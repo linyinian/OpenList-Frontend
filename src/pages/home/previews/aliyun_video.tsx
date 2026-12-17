@@ -9,7 +9,15 @@ import {
   setShouldKeepState,
 } from "~/store"
 import { ObjType, PResp } from "~/types"
-import { ext, handleResp, notify, r, pathDir, pathJoin } from "~/utils"
+import {
+  ext,
+  handleResp,
+  notify,
+  r,
+  pathDir,
+  pathJoin,
+  safeJsonParse,
+} from "~/utils"
 import Artplayer from "artplayer"
 import { type Option } from "artplayer"
 import { type Setting } from "artplayer"
@@ -20,13 +28,6 @@ import artplayerPluginAss from "~/components/artplayer-plugin-ass"
 import Hls from "hls.js"
 import { currentLang } from "~/app/i18n"
 import { AutoHeightPlugin, VideoBox } from "./video_box"
-import {
-  clearProgress,
-  isRememberEnabled,
-  resolveResumeTime,
-  saveProgress,
-} from "./play_progress"
-import { fixPlaybackRateLabel, rememberPlaybackRate } from "./playback_rate"
 import { ArtPlayerIconsSubtitle } from "~/components/icons"
 import { useNavigate } from "@solidjs/router"
 import { TiWarning } from "solid-icons/ti"
@@ -158,8 +159,7 @@ const Preview = () => {
       : "en",
     lock: true,
     fastForward: true,
-    // 注意:不要开 `autoPlayback`,它会在打开视频时弹出「上次看到 xx / 跳转播放」
-    // 的询问浮层。进度记忆改由 ./play_progress 静默处理。
+    autoPlayback: true,
     autoOrientation: true,
     airplay: true,
   }
@@ -308,7 +308,10 @@ const Preview = () => {
         synchronousPlayback: false,
         theme: "dark",
         heatmap: true,
-        ...JSON.parse(localStorage.getItem("danmuku_config") || "{}"),
+        // 配置来自 localStorage，解析失败时忽略，避免整个预览页白屏
+        ...safeJsonParse<Partial<DanmukuOption>>(
+          localStorage.getItem("danmuku_config"),
+        ),
         emitter: false,
         danmuku: proxyLink(danmu, true),
       }),
@@ -342,59 +345,11 @@ const Preview = () => {
         }
       })
       player = new Artplayer(option)
-      // 倍速菜单里的 1.75 需要修正显示标签(artplayer 默认会显示成 "1.8")
-      fixPlaybackRateLabel(player)
-      // 记住上次选择的倍速,打开/换源后静默恢复
-      rememberPlaybackRate(player)
-      let auto_fullscreen: boolean
-      switch (searchParams["auto_fullscreen"]) {
-        case "true":
-          auto_fullscreen = true
-        case "false":
-          auto_fullscreen = false
-        default:
-          auto_fullscreen = false
-      }
+      // 每个分支都必须 break：旧写法 true 会穿透到 false，导致自动全屏永远失效
+      const auto_fullscreen = searchParams["auto_fullscreen"] === "true"
       player.on("ready", () => {
         player.fullscreen = auto_fullscreen
       })
-      // 静默记住 / 恢复播放进度(替代 artplayer 内置 autoPlayback 的询问浮层)
-      let resumeId: string | undefined
-      let resumeTarget = 0
-      let lastSaved = 0
-      const currentId = () => {
-        const id = player.option.id
-        return id === undefined || id === null ? undefined : String(id)
-      }
-      player.on("video:timeupdate", () => {
-        if (!player.playing || !remember()) return
-        const now = Date.now()
-        if (now - lastSaved < 1000) return // timeupdate 约 4 次/秒,节流到 1 秒
-        lastSaved = now
-        // 一并记录总时长,供首页「上次观看」显示进度比例(缺失也不影响续播)
-        saveProgress(currentId(), player.currentTime, player.duration)
-      })
-      // metadata 就绪后才能算出目标位置(那时才拿得到 duration)
-      player.on("video:loadedmetadata", () => {
-        const id = currentId()
-        if (!id || resumeId === id) return
-        resumeId = id
-        resumeTarget = remember() ? resolveResumeTime(id, player.duration) : 0
-      })
-      // ⚠️ 真正的 seek 必须等到数据可播(loadeddata / canplay):
-      // 在 loadedmetadata 阶段赋 currentTime 会被浏览器随后的「初始 seek 到 0」冲掉
-      const applyResume = () => {
-        if (!resumeId || resumeTarget <= 0) return
-        if (player.video.readyState < 2) return
-        if (Math.abs(player.currentTime - resumeTarget) <= 1.5) {
-          // 已经到位(或用户已经拖到这附近),不再干预
-          resumeTarget = 0
-          return
-        }
-        player.seek = resumeTarget
-      }
-      player.on("video:loadeddata", applyResume)
-      player.on("video:canplay", applyResume)
       if (danmu) {
         player.on("artplayerPluginDanmuku:config", (option) => {
           const {
@@ -427,8 +382,6 @@ const Preview = () => {
         })
       }
       player.on("video:ended", () => {
-        // 已看完,清掉进度,下次从头播
-        clearProgress(currentId())
         if (!autoNext()) return
         next_video()
       })
@@ -487,12 +440,8 @@ const Preview = () => {
   })
   const [autoNext, setAutoNext] = createSignal()
   const [warnVisible, setWarnVisible] = createSignal(false)
-  const [remember, setRemember] = createSignal(isRememberEnabled())
   return (
-    <VideoBox
-      onAutoNextChange={setAutoNext}
-      onRememberProgressChange={setRemember}
-    >
+    <VideoBox onAutoNextChange={setAutoNext}>
       <Box w="$full" h="60vh" id="video-player" />
       <Show when={warnVisible()}>
         <Center w="100%" h="60vh" bgColor="black">
